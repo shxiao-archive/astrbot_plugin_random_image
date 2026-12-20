@@ -1,0 +1,14 @@
+{
+  "album_sync_enabled": {
+    "description": "启用上传时同步到群相册",
+    "hint": "开启后，在下方启用群内执行 /上传 时会自动同步到专属群相册（首次上传或同步时自动创建并永久绑定相册 ID；同一张图片按 SHA-256 去重，只传一次，直写图片描述 sPicTitle / sPicDesc）。",
+    "type": "bool",
+    "default": true
+  },
+  "album_sync_groups": {
+    "description": "启用群相册同步的群号列表",
+    "hint": "仅对列表中的群启用同步上传；留空表示所有群都不自动同步。",
+    "type": "list",
+    "default": []
+  }
+}

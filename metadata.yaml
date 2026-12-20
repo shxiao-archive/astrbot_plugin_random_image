@@ -1,0 +1,8 @@
+name: astrbot_plugin_random_image
+display_name: 赛博史官（群图库）
+author: Shxiao
+desc: 群图片库插件：支持上传、随机、模糊搜索、列表、改名、删除及 QQ 群相册同步（直写图片描述、按内容去重、自动建册并永久绑定 ID）。
+short_desc: 群命名图库 + 自动同步 QQ 群相册
+version: "2.0.0"
+repo: ""
+astrbot_version: ">=4.26.0,<5"
