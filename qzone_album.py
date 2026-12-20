@@ -18,8 +18,29 @@ MAX_SLICE_SIZE = 4 * 1024 * 1024
 FALLBACK_ALBUM_NAME = "群相册"
 ALBUM_CARD_KEYWORDS = ("相册", "album", "qzone", "qun_album", "上传了")
 QZONE_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36"
+RETRYABLE_QZONE_RETS = {-922, -115}
+UPLOAD_RETRY_DELAYS = (2.5, 4.0)
 
 _LAST_BATCH_ID = 0
+
+
+class QzoneUploadError(RuntimeError):
+    """Qzone 群相册上传失败异常，保留 ret 码以便判断是否可重试。"""
+
+    def __init__(self, message: str, *, ret: int | None = None) -> None:
+        super().__init__(message)
+        self.ret = ret
+
+    @property
+    def retryable(self) -> bool:
+        return self.ret in RETRYABLE_QZONE_RETS
+
+
+def _coerce_ret(raw: Any) -> int | None:
+    try:
+        return int(raw) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _next_batch_id() -> int:
@@ -389,9 +410,9 @@ class QzoneAlbumSyncer:
                 if isinstance(data_obj, dict) and data_obj.get("flag") == 1:
                     logger.info(f"Qzone 群相册秒传完成 ({group_id}/{pic_desc})")
                     return batch_id, _extract_album_id_from_resp(ctrl_data)
-                ret = ctrl_data.get("ret") if isinstance(ctrl_data, dict) else None
+                ret = _coerce_ret(ctrl_data.get("ret") if isinstance(ctrl_data, dict) else None)
                 msg = ctrl_data.get("msg") if isinstance(ctrl_data, dict) else str(ctrl_data)[:200]
-                raise RuntimeError(f"创建群相册会话失败: ret={ret}, msg={msg}")
+                raise QzoneUploadError(f"创建群相册会话失败: ret={ret}, msg={msg}", ret=ret)
 
             session = str(data_obj["session"])
             slice_size = _resolve_slice_size(data_obj.get("slice_size"))
@@ -435,7 +456,11 @@ class QzoneAlbumSyncer:
                 up_resp.raise_for_status()
                 up_json = up_resp.json()
                 if up_json.get("ret") != 0:
-                    raise RuntimeError(f"分片 {s_seq} 上传失败: ret={up_json.get('ret')}, msg={up_json.get('msg')}")
+                    ret = _coerce_ret(up_json.get("ret"))
+                    raise QzoneUploadError(
+                        f"分片 {s_seq} 上传失败: ret={ret}, msg={up_json.get('msg')}",
+                        ret=ret,
+                    )
                 found_aid = _extract_album_id_from_resp(up_json)
                 if found_aid:
                     resp_album_id = found_aid
@@ -479,35 +504,72 @@ class QzoneAlbumSyncer:
             except Exception as err:
                 logger.warning(f"上传前拉取群消息历史失败 ({group_id}): {err}")
 
+            batch_id = 0
+            resp_album_id = ""
+            upload_attempted = False
+            max_attempts = len(UPLOAD_RETRY_DELAYS) + 1
             try:
-                batch_id, resp_album_id = await self._upload_single_with_desc(
-                    bot=bot,
-                    uin=uin,
-                    group_id=str(group_id),
-                    album_id=album_id,
-                    album_name=album_name or FALLBACK_ALBUM_NAME,
-                    filepath=filepath,
-                    pic_desc=name,
-                )
-            except Exception as err:
+                for attempt in range(max_attempts):
+                    if attempt > 0 and created_attempt and not album_id:
+                        try:
+                            retry_albums = await self.fetch_album_list(bot, group_id)
+                            new_albums = [
+                                a for a in retry_albums
+                                if a.get("album_id") and str(a.get("album_id")) not in before_album_ids
+                            ]
+                            if new_albums:
+                                album_id = str(new_albums[0].get("album_id") or "")
+                                album_name = str(new_albums[0].get("album_name") or new_albums[0].get("name") or "")
+                                created_attempt = False
+                                logger.info(
+                                    f"重试前检测到已创建的群相册，直接复用 ({group_id}): name={album_name}, id={album_id}"
+                                )
+                        except Exception as check_err:
+                            logger.warning(f"重试前复查相册列表失败 ({group_id}): {check_err}")
+
+                    upload_attempted = True
+                    try:
+                        batch_id, resp_album_id = await self._upload_single_with_desc(
+                            bot=bot,
+                            uin=uin,
+                            group_id=str(group_id),
+                            album_id=album_id,
+                            album_name=album_name or FALLBACK_ALBUM_NAME,
+                            filepath=filepath,
+                            pic_desc=name,
+                        )
+                        break
+                    except Exception as err:
+                        is_retryable = (
+                            (isinstance(err, QzoneUploadError) and err.retryable)
+                            or isinstance(err, (httpx.TimeoutException, httpx.TransportError))
+                        )
+                        if is_retryable and attempt < len(UPLOAD_RETRY_DELAYS):
+                            delay = UPLOAD_RETRY_DELAYS[attempt]
+                            logger.warning(
+                                f"群相册上传临时失败 ({group_id}/{name})，第 {attempt + 1}/{max_attempts} 次: {err}；{delay}s 后重试"
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        if created_attempt:
+                            logger.warning(f"自动新建群相册并上传失败 ({group_id}): {err}")
+                            return "need_create", f"自动新建群相册失败（{err}）"
+                        logger.error(f"上传群相册失败 ({group_id}/{album_id}): {err}")
+                        return "error", f"同步群相册失败：{err}"
+
                 if created_attempt:
-                    logger.warning(f"自动新建群相册并上传失败 ({group_id}): {err}")
-                    return "need_create", f"自动新建群相册失败（{err}）"
-                logger.error(f"上传群相册失败 ({group_id}/{album_id}): {err}")
-                return "error", f"同步群相册失败：{err}"
-
-            if created_attempt:
-                album_id, album_name = await self._bind_created_album(
-                    bot, str(group_id), before_album_ids, resp_album_id
-                )
-
-            await self._recall_new_album_cards(
-                bot=bot,
-                group_id=str(group_id),
-                bot_uin=uin,
-                album_name=album_name,
-                before_ids=before_msg_ids,
-            )
+                    album_id, album_name = await self._bind_created_album(
+                        bot, str(group_id), before_album_ids, resp_album_id
+                    )
+            finally:
+                if upload_attempted:
+                    await self._recall_new_album_cards(
+                        bot=bot,
+                        group_id=str(group_id),
+                        bot_uin=uin,
+                        album_name=album_name,
+                        before_ids=before_msg_ids,
+                    )
 
             if album_id:
                 meta["album_id"] = album_id

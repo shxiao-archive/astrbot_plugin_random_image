@@ -25,6 +25,7 @@ if PKG_PARENT not in sys.path:
 
 from astrbot_plugin_random_image.qzone_album import (  # noqa: E402
     QzoneAlbumSyncer,
+    QzoneUploadError,
     _calc_bkn,
     _extract_album_id_from_resp,
     _normalize_album_list,
@@ -167,6 +168,92 @@ class QzoneAlbumTests(unittest.TestCase):
                     status2, msg2 = await syncer.sync_file(bot, "999", "10001", "图1重复", img_path)
                     self.assertEqual(status2, "duplicate")
                     self.assertIn("未重复上传", msg2)
+
+        asyncio.run(run())
+
+    def test_retry_on_transient_error_and_recall_on_failure(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                store = ImageStore(Path(tmp))
+                gd = store.get_group_dir("10002")
+                img_path = gd / "图2.jpg"
+                img_path.write_bytes(b"img-data-2")
+                syncer = QzoneAlbumSyncer(store)
+
+                state = {"albums": [], "attempts": 0, "recalled": [], "history_calls": 0}
+
+                async def fake_action(action, **kwargs):
+                    if action == "get_qun_album_list":
+                        return {"album_list": list(state["albums"]), "attach_info": "", "has_more": False}
+                    if action == "get_group_msg_history":
+                        state["history_calls"] += 1
+                        if state["history_calls"] == 1:
+                            return {"messages": [{"message_id": 200, "user_id": 1, "message": []}]}
+                        return {
+                            "messages": [
+                                {"message_id": 200, "user_id": 1, "message": []},
+                                {
+                                    "message_id": 201,
+                                    "user_id": 999,
+                                    "message": [{"type": "json", "data": {"data": "群相册"}}],
+                                },
+                            ]
+                        }
+                    if action == "delete_msg":
+                        state["recalled"].append(kwargs["message_id"])
+                        return {}
+                    raise AssertionError(f"unexpected action: {action}")
+
+                async def flaky_upload(**kwargs):
+                    state["attempts"] += 1
+                    if state["attempts"] == 1:
+                        raise QzoneUploadError("分片 0 上传失败: ret=-115", ret=-115)
+                    state["albums"].append({"album_id": "RETRY_OK", "album_name": "群相册"})
+                    return 88888, ""
+
+                bot = _FakeBot(fake_action)
+                with patch.object(QzoneAlbumSyncer, "_upload_single_with_desc", side_effect=flaky_upload), \
+                     patch("astrbot_plugin_random_image.qzone_album.asyncio.sleep", return_value=None):
+                    status, _ = await syncer.sync_file(bot, "999", "10002", "图2", img_path)
+                    self.assertEqual(status, "ok")
+                    self.assertEqual(state["attempts"], 2)
+                    self.assertEqual(store.load_album_meta(gd)["album_id"], "RETRY_OK")
+                    self.assertEqual(state["recalled"], [201])
+
+                # 持续返回 -922 时，即使最终失败也必须在 finally 撤回已发出的卡片
+                img_path2 = gd / "图3.jpg"
+                img_path2.write_bytes(b"img-data-3")
+                state["attempts"] = 0
+                state["recalled"] = []
+                state["history_calls"] = 0
+
+                async def always_fail(**kwargs):
+                    state["attempts"] += 1
+                    raise QzoneUploadError("分片 0 上传失败: ret=-922", ret=-922)
+
+                with patch.object(QzoneAlbumSyncer, "_upload_single_with_desc", side_effect=always_fail), \
+                     patch("astrbot_plugin_random_image.qzone_album.asyncio.sleep", return_value=None):
+                    status, _ = await syncer.sync_file(bot, "999", "10002", "图3", img_path2)
+                    self.assertEqual(status, "error")
+                    self.assertEqual(state["attempts"], 3)
+                    self.assertEqual(state["recalled"], [201])
+
+                # 非重试错误应立即返回，不无谓重试
+                img_path3 = gd / "图4.jpg"
+                img_path3.write_bytes(b"img-data-4")
+                state["attempts"] = 0
+                state["recalled"] = []
+                state["history_calls"] = 0
+
+                async def non_retryable(**kwargs):
+                    state["attempts"] += 1
+                    raise QzoneUploadError("创建群相册会话失败: ret=-3000", ret=-3000)
+
+                with patch.object(QzoneAlbumSyncer, "_upload_single_with_desc", side_effect=non_retryable), \
+                     patch("astrbot_plugin_random_image.qzone_album.asyncio.sleep", return_value=None):
+                    status, _ = await syncer.sync_file(bot, "999", "10002", "图4", img_path3)
+                    self.assertEqual(status, "error")
+                    self.assertEqual(state["attempts"], 1)
 
         asyncio.run(run())
 
